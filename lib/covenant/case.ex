@@ -27,6 +27,9 @@ defmodule Covenant.Case do
   A violation is a compile error that names the test's file and line, so a
   tag naming a typo or a retired obligation never reaches `mix test`.
 
+  For large suites, call `preload!/0` in `test/test_helper.exs` after
+  `ExUnit.start()` to parse the Contract once per run.
+
   ## The sibling layout
 
   In a file under the sibling layout's directory (`contract/<primitive>/`,
@@ -71,6 +74,46 @@ defmodule Covenant.Case do
   alias Covenant.Contract
   alias Covenant.Contract.{Component, Obligation}
   alias Covenant.Parser.Primitive
+
+  @snapshot {__MODULE__, :snapshot}
+
+  @doc """
+  Load one Contract snapshot for the current ExUnit suite.
+
+  Call once after `ExUnit.start()`, before loading tests. The snapshot is
+  shared by compiler processes in this VM. It stays fixed during the suite.
+  A new call reads the files again, even if the paths have not changed.
+  ExUnit discards the snapshot after the suite. Modules using other contract
+  or sibling directories still load those files independently.
+
+  Accepts the same `:contracts` and `:sibling` directories as `use Covenant.Case`.
+  """
+  @spec preload!(keyword()) :: :ok
+  def preload!(opts \\ []) do
+    opts =
+      Keyword.validate!(opts,
+        contracts: Covenant.contracts_dir(),
+        sibling: Covenant.sibling_dir()
+      )
+
+    dir = opts[:contracts]
+    sibling = opts[:sibling]
+    key = paths(dir, sibling)
+    :persistent_term.erase(@snapshot)
+    contract = Contract.load!(dir, sibling: sibling)
+    ref = make_ref()
+
+    ExUnit.after_suite(fn _ ->
+      case :persistent_term.get(@snapshot, nil) do
+        {^ref, _, _} -> :persistent_term.erase(@snapshot)
+        _ -> :ok
+      end
+    end)
+
+    :persistent_term.put(@snapshot, {ref, key, contract})
+  end
+
+  defp paths(dir, sibling), do: {Path.expand(dir), sibling && Path.expand(sibling)}
 
   defmacro __using__(opts) do
     {component, opts} = Keyword.pop(opts, :component)
@@ -206,6 +249,16 @@ defmodule Covenant.Case do
   end
 
   defp load_contract(dir, sibling, env) do
+    case :persistent_term.get(@snapshot, nil) do
+      {_, key, contract} ->
+        if key == paths(dir, sibling), do: contract, else: read_contract(dir, sibling, env)
+
+      nil ->
+        read_contract(dir, sibling, env)
+    end
+  end
+
+  defp read_contract(dir, sibling, env) do
     case Contract.load(dir, sibling: sibling) do
       {:ok, contract} ->
         contract
